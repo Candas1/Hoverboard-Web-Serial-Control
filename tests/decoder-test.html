@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Decoder test</title>
+  <style>body{font-family:monospace;background:#111;color:#ddd;margin:16px} .ok{color:#6c6} .fail{color:#f66}</style>
+</head>
+<body>
+<h3>Serial decoder test</h3>
+<p>Compares the decoder of <code>js/serial.js</code> with the original one (commit cb1f9b9) on generated streams,
+cut into random chunks. Open with a local web server from the repository root, e.g.
+<code>python -m http.server</code> then <code>http://localhost:8000/tests/decoder-test.html</code>.</p>
+<pre id="out">Running...</pre>
+<script src="../js/struct.min.js"></script>
+<script>
+const LEGACY_URL = "https://cdn.jsdelivr.net/gh/Candas1/Hoverboard-Web-Serial-Control@cb1f9b9b8d3495b9853a095427e0bda93791be64/js/serial.js";
+const out = document.getElementById('out');
+const lines = [];
+let failures = 0;
+function print(text, cls){ lines.push(cls ? `<span class="${cls}">${text}</span>` : text); out.innerHTML = lines.join('\n'); }
+function check(name, ok, detail){ if (!ok) failures++; print((ok ? 'PASS ' : 'FAIL ') + name + (detail ? ' : ' + detail : ''), ok ? 'ok' : 'fail'); }
+
+// ---- Stubs for the globals used by Serial ----
+let sink = null; // events of the current run: decoded messages and log lines
+var graph = { updateData: m => { if (sink) sink.push('msg ' + JSON.stringify(m)); } };
+var telemetry = { update: () => {} };
+var log = { write: (text, type) => { if (sink) sink.push('log' + type + ' ' + text); }, writeLog: () => {} };
+var watchIn = { checked: false };
+var statsdiv = { style: { display: 'none' } };
+
+// ---- Deterministic random numbers ----
+function rng(seed){ return function(){ seed |= 0; seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+  t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const randInt = (r, min, max) => min + Math.floor(r() * (max - min + 1));
+
+// ---- Stream generators ----
+const FIELDS = { binary: 9, binarycur: 10 };
+function frame(r, nfields, badChecksum){
+  const dv = new DataView(new ArrayBuffer(nfields * 2));
+  dv.setUint16(0, 0xABCD, true);
+  let x = 0xABCD;
+  for (let f = 1; f < nfields - 1; f++){ const v = randInt(r, -32768, 32767); dv.setInt16(2*f, v, true); x ^= dv.getUint16(2*f, true); }
+  dv.setUint16(2*(nfields-1), badChecksum ? (x ^ 1) : x, true);
+  return new Uint8Array(dv.buffer);
+}
+function binaryStream(r, protocol, count, dirty){
+  const parts = [];
+  for (let n = 0; n < count; n++){
+    const p = r();
+    if (!dirty || p < 0.80) parts.push(frame(r, FIELDS[protocol], false));
+    else if (p < 0.88) parts.push(frame(r, FIELDS[protocol], true));
+    else if (p < 0.95) parts.push(Uint8Array.from({length: randInt(r,1,7)}, () => randInt(r,0,255)));
+    else parts.push(Uint8Array.from([0xCD, 0xAB, ...Array.from({length: randInt(r,0,25)}, () => randInt(r,0,255))]));
+  }
+  return concat(parts);
+}
+function asciiStream(r, count){
+  // Starts in the middle of a line, like when connecting to a running board
+  let s = 'n:12 Temp:345\r\n'.slice(randInt(r, 1, 10));
+  for (let n = 0; n < count; n++){
+    const p = r(), v = () => randInt(r, -2000, 2000);
+    if (p < 0.85) s += `in1:${v()} in2:${v()} cmdL:${v()} cmdR:${v()} BatADC:${v()} BatV:${v()} TempADC:${v()} Temp:${v()} \r\n`;
+    else if (p < 0.90) s += '!Error: something went wrong\r\n';
+    else if (p < 0.95) s += 'Hoverboard info text\r\n';
+    else if (p < 0.97) s += 'a:1 b c:\r\n';
+    else s += '\r\n';
+  }
+  return Uint8Array.from(s, c => c.charCodeAt(0));
+}
+function concat(parts){
+  const total = new Uint8Array(parts.reduce((a, p) => a + p.length, 0));
+  let o = 0; for (const p of parts){ total.set(p, o); o += p.length; }
+  return total;
+}
+function chunks(r, bytes, maxChunk){
+  const list = []; let o = 0;
+  while (o < bytes.length){ const n = randInt(r, 1, maxChunk); list.push(bytes.subarray(o, o + n)); o += n; }
+  return list;
+}
+
+// ---- Running a decoder ----
+function runNew(Serial, protocol, chunkList){
+  const s = new Serial(10000); s.protocol = protocol; sink = [];
+  for (const c of chunkList) s.receive(c);
+  const events = sink; sink = null;
+  return { events, success: s.success, skip: s.skip, error: s.error };
+}
+function runLegacy(Serial, protocol, chunkList){
+  const s = new Serial(10000); s.protocol = protocol; sink = [];
+  for (const c of chunkList){ s.bufferWrite(c); s.readLoop(); }
+  const events = sink; sink = null;
+  return { events, success: s.success, skip: s.skip, error: s.error };
+}
+function firstDiff(a, b){
+  const n = Math.max(a.length, b.length);
+  for (let i = 0; i < n; i++) if (a[i] !== b[i]) return i;
+  return -1;
+}
+function sameEvents(a, b){ return firstDiff(a, b) < 0; }
+
+// Reference for ascii: the lines between \n, decoded one by one by the new line parser
+function asciiReference(NewSerial, bytes){
+  const s = new NewSerial(10000); sink = [];
+  const text = String.fromCharCode.apply(null, bytes);
+  const parts = text.split('\n');
+  for (const line of parts.slice(1, -1)) s.parseAscii(line);
+  const events = sink; sink = null;
+  return { events, lines: parts.length - 2 };
+}
+
+async function load(url){
+  const src = await (await fetch(url)).text();
+  return new Function(src + '\nreturn Serial;')();
+}
+
+async function main(){
+  const NewSerial = await load('../js/serial.js');
+  const OldSerial = await load(LEGACY_URL);
+  const results = { failures: 0, perf: {} };
+
+  // 1. Binary: clean streams decode every frame; dirty streams give the same result as the original
+  for (const protocol of ['binary', 'binarycur']){
+    for (let seed = 1; seed <= 20; seed++){
+      const r = rng(seed);
+      const clean = binaryStream(r, protocol, 500, false);
+      const res = runNew(NewSerial, protocol, chunks(r, clean, 64));
+      if (res.success !== 500 || res.skip !== 0 || res.error !== 0){ check(`${protocol} clean seed ${seed}`, false, JSON.stringify(res).slice(0,200)); }
+    }
+    check(`${protocol}: clean stream, 20 seeds x 500 frames, all frames decoded, no skip/error`, true);
+
+    let same = 0, total = 0, frames = 0, skips = 0, errors = 0;
+    for (let seed = 1; seed <= 50; seed++){
+      const r = rng(1000 + seed);
+      const stream = binaryStream(r, protocol, 2000, true);
+      for (const maxChunk of [1, 20, 64, 255]){
+        const list = chunks(rng(seed * 7 + maxChunk), stream, maxChunk);
+        const a = runLegacy(OldSerial, protocol, list), b = runNew(NewSerial, protocol, list);
+        total++;
+        if (sameEvents(a.events, b.events) && a.success === b.success && a.skip === b.skip && a.error === b.error) same++;
+        else if (total - same <= 3) print(`  diff ${protocol} seed ${seed} chunk ${maxChunk}: old ${a.success}/${a.skip}/${a.error} new ${b.success}/${b.skip}/${b.error}, first event diff #${firstDiff(a.events,b.events)}`);
+        frames += b.success; skips += b.skip; errors += b.error;
+      }
+    }
+    check(`${protocol}: dirty streams (bad checksums, garbage, false start frames), old == new`, same === total,
+          `${same}/${total} runs identical (messages, log lines, success/skip/error), ${frames} frames, ${skips} skips, ${errors} errors`);
+  }
+
+  // 2. Every split point of one frame
+  {
+    const r = rng(42); const f = binaryStream(r, 'binarycur', 3, false);
+    let ok = true;
+    for (let cut = 1; cut < f.length; cut++){
+      const res = runNew(NewSerial, 'binarycur', [f.subarray(0, cut), f.subarray(cut)]);
+      if (res.success !== 3) ok = false;
+    }
+    check('binarycur: 3 frames cut at every position, all decoded', ok);
+  }
+
+  // 3. Ascii: new == reference (all lines between \n). The original decoder is measured against the same reference:
+  //    lines it lost, and wrong events (truncated lines) it produced.
+  {
+    let same = 0, total = 0;
+    results.asciiOld = {};
+    for (const maxChunk of [1, 20, 64, 255]){
+      let expected = 0, lost = 0, wrong = 0, identicalRuns = 0;
+      for (let seed = 1; seed <= 50; seed++){
+        const stream = asciiStream(rng(2000 + seed), 600); // ~ 50 kB: the original 10 kB ring buffer wraps several times
+        const ref = asciiReference(NewSerial, stream);
+        const list = chunks(rng(seed * 13 + maxChunk), stream, maxChunk);
+        const b = runNew(NewSerial, 'ascii', list);
+        total++;
+        if (sameEvents(ref.events, b.events)) same++;
+        else if (total - same <= 3) print(`  diff ascii new vs reference seed ${seed} chunk ${maxChunk}: event #${firstDiff(ref.events,b.events)}`);
+
+        const a = runLegacy(OldSerial, 'ascii', list);
+        if (sameEvents(a.events, ref.events)) identicalRuns++;
+        const left = new Map();
+        ref.events.forEach(e => left.set(e, (left.get(e) || 0) + 1));
+        for (const e of a.events){ const c = left.get(e); if (c) left.set(e, c - 1); else wrong++; }
+        for (const c of left.values()) lost += c;
+        expected += ref.events.length;
+      }
+      results.asciiOld[maxChunk] = { expected, lost, wrong, identicalRuns };
+      print(`INFO ascii original decoder, chunks of 1..${maxChunk} bytes: ${identicalRuns}/50 runs correct, ` +
+            `${lost}/${expected} lines lost (${(100*lost/expected).toFixed(1)} %), ${wrong} wrong events (truncated lines)`);
+    }
+    check('ascii: new decoder == every line between \\n, 50 seeds x 4 chunk sizes', same === total, `${same}/${total}`);
+  }
+
+  // 4. Ascii without any \n (wrong mode): the buffer does not grow without limit
+  {
+    const s = new NewSerial(10000); s.protocol = 'ascii';
+    const junk = new Uint8Array(255).fill(0x41);
+    for (let n = 0; n < 2000; n++) s.receive(junk);
+    check('ascii: 500 kB without \\n, buffer stays bounded', s.buffer.length <= 2 * (10000 + 255) && s.bufferLength <= 10000,
+          `buffer ${s.buffer.length} bytes, pending ${s.bufferLength}`);
+  }
+
+  // 5. Speed: decoding only (no display), median of 5 runs
+  function median(a){ a = a.slice().sort((x,y) => x-y); return a[Math.floor(a.length/2)]; }
+  for (const [name, protocol, stream] of [
+      ['binarycur', 'binarycur', binaryStream(rng(7), 'binarycur', 100000, false)],
+      ['ascii', 'ascii', asciiStream(rng(8), 20000)]]){
+    const list = chunks(rng(9), stream, 64);
+    const tOld = [], tNew = [];
+    for (let k = 0; k < 5; k++){
+      let t = performance.now(); runLegacy(OldSerial, protocol, list); tOld.push(performance.now() - t);
+      t = performance.now(); runNew(NewSerial, protocol, list); tNew.push(performance.now() - t);
+    }
+    const mOld = median(tOld), mNew = median(tNew), kb = stream.length / 1024;
+    results.perf[name] = { kB: Math.round(kb), oldMs: +mOld.toFixed(1), newMs: +mNew.toFixed(1) };
+    print(`PERF ${name}: ${Math.round(kb)} kB in 64-byte chunks, old ${mOld.toFixed(1)} ms (${(kb/mOld*1000/1024).toFixed(1)} MB/s), new ${mNew.toFixed(1)} ms (${(kb/mNew*1000/1024).toFixed(1)} MB/s), x${(mOld/mNew).toFixed(1)}`);
+  }
+
+  results.failures = failures;
+  print(failures ? `\n${failures} FAILED` : '\nALL PASSED', failures ? 'fail' : 'ok');
+  window.results = results;
+}
+main().catch(e => { print('ERROR ' + e.stack, 'fail'); window.results = { error: String(e) }; });
+</script>
+</body>
+</html>
