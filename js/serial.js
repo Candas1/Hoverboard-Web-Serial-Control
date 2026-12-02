@@ -78,7 +78,8 @@ class Serial {
 
   async connect() {
     if (this.connected){
-      // disconnect
+      // disconnect: first stop the motors, while the connection is still open
+      await this.sendNeutral();
       if (this.API == 'bluetooth'){
         this.device.gatt.disconnect();
       }else{
@@ -98,45 +99,56 @@ class Serial {
   }
 
   async connectSerial(){
-    if ("serial" in navigator) {
+    if (!("serial" in navigator)) return;
 
+    try{
       this.port = await navigator.serial.requestPort();
       // Open and begin reading.
       await this.port.open({
         baudRate: baudrate.value
       });
-      
-      // Update UI
-      this.setConnected();
- 
-      while (this.port.readable) {
-        this.inputStream = this.port.readable;
-        this.reader = this.inputStream.getReader();
-        
-        try{
-          while (true){
-            const { value, done } = await this.reader.read();
-            if (done) {
-              log.write("Reader canceled",2);
-              break;
-            }
-    
-            this.receive(value);
-            if (!this.connected) break;
-          }
-        }catch (error) {
-          // Handle non-fatal read error.
-          console.log(error,2);
-        } finally{
-          
-        }
-        if (!this.connected) break;   
-      }
-
-      this.reader.releaseLock();
-      this.port.close();
-      this.setDisconnected();
+    }catch (error){
+      // No port selected, port already used by another program, ...
+      log.write("Serial port not opened: " + error.message, 2);
+      return;
     }
+
+    // One writer for the whole connection
+    this.writer = this.port.writable.getWriter();
+
+    // Update UI
+    this.setConnected();
+
+    while (this.port.readable) {
+      this.reader = this.port.readable.getReader();
+
+      try{
+        while (true){
+          const { value, done } = await this.reader.read();
+          if (done) {
+            log.write("Reader canceled",2);
+            break;
+          }
+
+          this.receive(value);
+          if (!this.connected) break;
+        }
+      }catch (error) {
+        // Non-fatal errors (framing, buffer overrun) keep the port readable,
+        // fatal ones (cable unplugged) make it null and end the loop
+        log.write("Serial read error: " + error.message, 2);
+      }
+      this.reader.releaseLock();
+      if (!this.connected) break;
+    }
+
+    this.writer.releaseLock();
+    try{
+      await this.port.close();
+    }catch (error){
+      console.log(error);
+    }
+    this.setDisconnected();
   }
 
   connectBluetooth(){
@@ -171,12 +183,13 @@ class Serial {
       this.characteristic.addEventListener('characteristicvaluechanged',this.handleCharacteristicValueChanged);
     })
     .catch(error => {
-      console.log(error);
+      log.write("Bluetooth not connected: " + error.message, 2);
     });
   }
 
   handleCharacteristicValueChanged(event) {
-    let chunk = new Uint8Array(event.target.value.buffer);
+    let value = event.target.value; // DataView, can be a part of a bigger buffer
+    let chunk = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
     serial.receive(chunk);
   }
 
@@ -366,17 +379,32 @@ class Serial {
         break;
     }
 
-    this.send(bytes);
+    return this.send(bytes);
 
   };
+
+  async sendNeutral(){
+    // Send the command of released joysticks once, e.g. before disconnecting
+    // or changing protocol, so the motors stop instead of waiting for the board timeout
+    if (!this.connected || control.protocol == "off") return;
+    control.initJoysticks();
+    control.mixer();
+    // Bluetooth: wait for the message being sent, otherwise this one would be dropped
+    for (let i = 0; i < 10 && this.bleSending; i++){
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    await this.sendBinary();
+  }
 
   async send(bytes){
     if (this.API == 'serial'){
       // Web Serial
-      this.outputStream = this.port.writable;
-      this.writer = this.outputStream.getWriter();
-      this.writer.write(bytes);
-      this.writer.releaseLock();
+      try{
+        await this.writer.write(bytes);
+      }catch (error){
+        // Port closed or cable unplugged: the read loop handles the disconnection
+        console.log(error);
+      }
     }else{
       if (this.bleSending) return;
       // Web Bluetooth
