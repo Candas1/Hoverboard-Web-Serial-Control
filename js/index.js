@@ -83,6 +83,13 @@ window.addEventListener("load", function(event) {
   toggleSubplot();
 
   serial.setDisconnected()
+
+  applySafeArea();
+
+  // Service worker: needed to install the page as an app
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('sw.js').catch(function(error){ console.log(error); });
+  }
   if (typeof(Worker)!=="undefined"){
     // Use webworker for interval to work even if tab is unfocused
     w = new Worker("js/timer.js");
@@ -116,6 +123,7 @@ async function requestWakeLock(){
 };
 
 window.addEventListener("resize", function(event) {
+  applySafeArea();
   control.initCanvas();
   speedo.initCanvas();
 });
@@ -286,6 +294,22 @@ function toggleEngine(){
 
 function toggleSubplot(){
   graph.subplot(subplotIn.value == "yes");
+}
+
+function applySafeArea(){
+  // Keep the controls out of the camera cutout in the fullscreen app.
+  // The browser gives the cutout size in screen pixels, but the page is laid out wider
+  // than the screen (980 px, no width=device-width) and zoomed out to fit:
+  // scale the size to page pixels.
+  let probe = getComputedStyle(document.getElementById('safearea'));
+  let screenWidth = (window.innerWidth > window.innerHeight) ?
+                    Math.max(window.screen.width, window.screen.height) :
+                    Math.min(window.screen.width, window.screen.height);
+  let zoom = Math.max(1, window.innerWidth / screenWidth);
+  for (let side of ["top", "right", "bottom", "left"]){
+    let size = parseFloat(probe.getPropertyValue("padding-" + side)) || 0;
+    document.body.style.setProperty("--safe-" + side, (size * zoom) + "px");
+  }
 }
 
 function deleteData(){
