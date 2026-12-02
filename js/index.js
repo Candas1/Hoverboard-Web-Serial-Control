@@ -171,6 +171,7 @@ function update(){
 }
 
 function switchView(newView){
+  if (view == "speedo" && newView != "speedo") speedo.leaveView();
   view = newView;
   serialdiv.style.visibility = "visible";
   switch (view){
@@ -257,6 +258,7 @@ function switchView(newView){
       controlcnv.style.display = "none";
       speedocnv.style.display  = "block";
       speedo.initCanvas();
+      speedo.enterView();
       speedocnv.click();
       break;
   }
