@@ -29,7 +29,7 @@ This view let's you visualize incoming Ascii and Binary messages:<br>
 * Pausing will stop automatic scrolling
 
 If stats are enabled, you can visualize following information:<br>
-* Buffer write and read offset
+* Bytes received and bytes decoded
 * Number of successful messages
 * Skipped Bytes
 * Errors

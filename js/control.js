@@ -134,7 +134,8 @@ class Control {
       this.gamepad = navigator.getGamepads()[event.gamepad.index];
       console.log("Gamepad connected at index %d : %s. %d buttons, %d axes.",
       this.gamepad.index, this.gamepad.id, this.gamepad.buttons.length, this.gamepad.axes.length);
-      this.gamepadInterval = setInterval(this.readGamepad.bind(this),50); 
+      clearInterval(this.gamepadInterval); // only one polling interval, even with several gamepads
+      this.gamepadInterval = setInterval(this.readGamepad.bind(this),50);
     } else {
       this.gamepad = null;
       console.log("Gamepad disconnected");
@@ -145,7 +146,8 @@ class Control {
 
   readGamepad(){
     // Poll Gamepad value and update Joysticks
-    var gamepad = navigator.getGamepads()[0];
+    var gamepad = navigator.getGamepads()[this.gamepad.index];
+    if (gamepad == null) return;
     this.inputs["JOY1"].normx = Math.round(gamepad.axes[0].toFixed(4) * 1000);
     this.inputs["JOY1"].normy = Math.round(gamepad.axes[1].toFixed(4) * -1000);
     this.inputs["JOY2"].normx = Math.round(gamepad.axes[2].toFixed(4) * 1000);
@@ -324,7 +326,7 @@ class Control {
     ["SWA","SWB","SWC","SWD","VRA","VRB"].forEach( key => this.setValues(this.landscape.inputs[key],{posy:this.cnv.height/3.5,visible:true,r:switchr}));
     
     this.portrait = {
-      mix:mixerIn.value = "mix2",
+      mix:"mix2",
       inputs:{
         JOY1:{posx:this.cnv.width / 2,
               posy:3 * this.cnv.height / 4,
@@ -354,7 +356,8 @@ class Control {
     }else{
       this.setValues(this,this.portrait);
     }
-    
+    mixerIn.value = this.mix; // show the mixer really used
+
     this.setPos();
     this.display();
   }

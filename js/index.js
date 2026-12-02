@@ -260,8 +260,10 @@ function toggleAPI(){
   switchView(view);
 }
 
-function toggleMode(){
+async function toggleMode(){
   serial.protocol = recin.value;
+  // Stop the motors with the previous protocol before changing it
+  if (sendin.value != control.protocol) await serial.sendNeutral();
   control.protocol = sendin.value;
   control.mixer(); // Force value calculation
   switchView(view);

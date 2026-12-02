@@ -12,6 +12,9 @@ class Graph {
     this.dataUpdateFrequency = 50;
     this.lastGraphUpdate = Date.now();
     this.graphUpdateFrequency = 400;
+    // Points kept per trace: 10 minutes at the maximum data rate (one point every 50 ms)
+    this.maxPoints = 12000;
+    this.initUpdateStruct();
     this.trace = {
       x: [],
       y: [],
@@ -159,14 +162,23 @@ class Graph {
 
         this.countTrace++;
         this.visibleTrace++; 
-        // Prepare empty structure
-        this.initUpdateStruct();
+        // Add the new trace to the points waiting for display, keep the other traces' points
+        this.update.x.push([]);
+        this.update.y.push([]);
         // Adjust subplot if needed
         if (this.subplotview) this.subplot(true);
-      }else{
-        this.update.x[this.key2trace[key]].push(time);
-        this.update.y[this.key2trace[key]].push(message[key]);
-        this.newDatapoints++;
+      }
+
+      let x = this.update.x[this.key2trace[key]];
+      let y = this.update.y[this.key2trace[key]];
+      x.push(time);
+      y.push(message[key]);
+      this.newDatapoints++;
+
+      // While the chart is not displayed or paused, points wait here: keep only the last maxPoints
+      if (x.length > this.maxPoints + 1000){
+        x.splice(0, x.length - this.maxPoints);
+        y.splice(0, y.length - this.maxPoints);
       }
     }
   }
@@ -177,7 +189,7 @@ class Graph {
        ){
        if (this.newDatapoints > 0){
         // extend traces and relayout
-        Plotly.extendTraces(chartdiv, this.update, this.traces);
+        Plotly.extendTraces(chartdiv, this.update, this.traces, this.maxPoints);
         this.initUpdateStruct();
         this.newDatapoints = 0;
       }
@@ -198,6 +210,7 @@ class Graph {
     this.newDatapoints = this.visibleTrace = this.countTrace = 0;
     this.traces = [];
     this.key2trace = {};   
+    this.initUpdateStruct();
     Plotly.newPlot(chartdiv, [] , this.layout, this.config);
   }
 
