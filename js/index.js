@@ -10,6 +10,7 @@ var viewIn = document.getElementById('view');
 
 var send_btn = document.getElementById('send');
 var connect_btn = document.getElementById('connect');
+var fullscreen_btn = document.getElementById('fullscreen');
 var pause_btn = document.getElementById('pause');
 var pause1_btn = document.getElementById('pause1');
 var trash_btn = document.getElementById('trash');
@@ -83,6 +84,17 @@ window.addEventListener("load", function(event) {
   toggleSubplot();
 
   serial.setDisconnected()
+
+  // Fullscreen button only if the browser can do it (not on iPhone)
+  if (!document.fullscreenEnabled) fullscreen_btn.style.display = "none";
+  document.addEventListener("fullscreenchange", function(){
+    fullscreen_btn.innerHTML = document.fullscreenElement ? '<ion-icon name="contract"></ion-icon>' : '<ion-icon name="expand"></ion-icon>';
+  });
+
+  // Service worker: needed to install the page as an app
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('sw.js').catch(function(error){ console.log(error); });
+  }
   if (typeof(Worker)!=="undefined"){
     // Use webworker for interval to work even if tab is unfocused
     w = new Worker("js/timer.js");
@@ -307,6 +319,14 @@ function pauseUpdate(){
     pause1_btn.innerHTML = '<ion-icon name="play"></ion-icon>';
   }
   graph.isPaused = log.isPaused = !log.isPaused;
+}
+
+function toggleFullscreen(){
+  if (document.fullscreenElement){
+    document.exitFullscreen();
+  }else{
+    document.documentElement.requestFullscreen().catch(function(error){ log.write("Fullscreen: " + error.message, 2); });
+  }
 }
 
 function sendCommand() {
