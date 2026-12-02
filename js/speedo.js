@@ -4,9 +4,17 @@ class Speedo {
     this.ctx = cnv.getContext('2d');
     this.direction = 1;
     this.autolimit = true;
-    this.lastSpeedoDisplay = Date.now();
-    this.speedoDisplayFrequency = 50;
     this.speedometer = [];
+
+    // Dials (rings, ticks, labels) are drawn once on this canvas, then copied at each frame
+    this.dialCnv = document.createElement('canvas');
+    this.dialCtx = this.dialCnv.getContext('2d');
+    this.dialsChanged = true;
+
+    // Needles move smoothly towards the received value, redrawn at the screen refresh rate
+    this.smoothing = 80; // time constant in ms
+    this.animating = false;
+    this.frameCallback = this.frame.bind(this);
     this.color = { blue:{},orange:{},red:{},green:{},purple:{}};
         
     // Blue
@@ -37,6 +45,7 @@ class Speedo {
       "DCLink"  :{name:"DCLink"  ,x:0,y:0,r:0,value:0,min:-30 ,max:30  ,step:12,start:155,end:385,decimal:1,icon:""  ,unit:"A"   ,display:"big"  ,labels:true ,ticks:true,color:[{name:"red",from:-30,to:-20},{name:"orange",from:-20,to:-10},{name:"green",from:-10,to:0},{name:"green",from:0,to:10},{name:"orange",from:10,to:20},{name:"red",from:20,to:30}]},
       "temp"    :{name:"temp"    ,x:0,y:0,r:0,value:0,min:25  ,max:55  ,step:6 ,start:125,end:55 ,decimal:1,icon:"🌡",unit:"°"   ,display:"small",labels:true ,ticks:true,color:[{name:"green",from:0,to:35.8},{name:"orange",from:35.8,to:48.9},{name:"red",from:48.9,to:55}]},
     };
+    for (let key in this.speedometer) this.speedometer[key].target = this.speedometer[key].value;
     this.initCanvas();
 
     // Update screen if new data   
@@ -73,15 +82,18 @@ class Speedo {
       this.speedometer.temp.y = this.speedometer.DCLink.y = this.cnv.height - (this.speedometer.speedRPM.y - this.speedometer.speedRPM.r) /2;
       this.speedometer.temp.r = this.speedometer.DCLink.r = this.speedometer.speedRPM.r/1.5;
     }
-    
+
+    this.dialsChanged = true;
     this.display();
   }
 
   setValue(key,value){
     if (key in this.speedometer){
-      this.speedometer[key].value = value;
+      // The needle moves to this target value in frame()
+      this.speedometer[key].target = Number(value);
       if (this.autolimit){
         // Adjust limits automatically
+        if (value > this.speedometer[key].max || value < this.speedometer[key].min) this.dialsChanged = true;
         this.speedometer[key].max = Math.max(this.speedometer[key].max,value);
         this.speedometer[key].min = Math.min(this.speedometer[key].min,value);
         if (Array.isArray(this.speedometer[key].color)){
@@ -103,9 +115,9 @@ class Speedo {
       let step = 100;
       // In demo mode, loop through value range of each speedometer
       for(let key in this.speedometer){
-        this.setValue(key,this.speedometer[key].value + (this.speedometer[key].max-this.speedometer[key].min)/step * this.direction);
-        if ((this.speedometer[key].value <= this.speedometer[key].min) ||
-            (this.speedometer[key].value >= this.speedometer[key].max)){
+        this.setValue(key,this.speedometer[key].target + (this.speedometer[key].max-this.speedometer[key].min)/step * this.direction);
+        if ((this.speedometer[key].target <= this.speedometer[key].min) ||
+            (this.speedometer[key].target >= this.speedometer[key].max)){
           switchDir = true;
         }
       }
@@ -117,11 +129,40 @@ class Speedo {
       }
     }
 
-    if (view=="speedo"){
-      // Check if display shoudl be refreshed  
-      if ( Date.now() - this.lastSpeedoDisplay < this.speedoDisplayFrequency) return;
-      this.lastSpeedoDisplay = Date.now();
-      this.display();
+    this.startAnimation();
+  }
+
+  startAnimation(){
+    // Redraw at the next screen refresh, if not already animating
+    if (this.animating || view != "speedo") return;
+    this.animating = true;
+    this.lastFrame = performance.now();
+    requestAnimationFrame(this.frameCallback);
+  }
+
+  frame(now){
+    // Move each needle towards its target: a fraction of the distance, depending on the time since the last frame
+    let fraction = 1 - Math.exp(-(now - this.lastFrame) / this.smoothing);
+    this.lastFrame = now;
+    let moving = false;
+    for (let key in this.speedometer){
+      let speedo = this.speedometer[key];
+      let distance = speedo.target - speedo.value;
+      if (Math.abs(distance) > (speedo.max - speedo.min) / 10000){
+        speedo.value += distance * fraction;
+        moving = true;
+      }else{
+        speedo.value = speedo.target;
+      }
+    }
+
+    this.display();
+
+    // Keep animating while a needle moves, stop otherwise to save battery
+    if (moving && view == "speedo"){
+      requestAnimationFrame(this.frameCallback);
+    }else{
+      this.animating = false;
     }
   }
 
@@ -137,12 +178,32 @@ class Speedo {
   }
 
   display(){
+    if (this.dialsChanged) this.drawDials();
+
+    // Copy the dials, then draw the values
+    this.ctx.shadowBlur = 0;
+    this.ctx.drawImage(this.dialCnv, 0, 0);
+    for (let key in this.speedometer){
+      this.drawValue(this.speedometer[key]);
+    }
+  }
+
+  drawDials(){
+    // Draw the parts that do not depend on the value on dialCnv.
+    // The drawing functions use this.ctx, so it points to dialCtx meanwhile.
+    this.dialCnv.width = this.cnv.width;
+    this.dialCnv.height = this.cnv.height;
+    let screenCtx = this.ctx;
+    this.ctx = this.dialCtx;
+
     this.ctx.fillStyle ="black";
     this.ctx.fillRect(0, 0, this.cnv.width, this.cnv.height);
-     
     for (let key in this.speedometer){
-      this.drawSpeedo(this.speedometer[key]);
+      this.drawDial(this.speedometer[key]);
     }
+
+    this.ctx = screenCtx;
+    this.dialsChanged = false;
   }
 
   drawNeedle(speedo,color) {
@@ -213,8 +274,8 @@ class Speedo {
     this.ctx.stroke();
   }
 
-  drawSpeedo(speedo) {
-    
+  drawDial(speedo) {
+    this.ctx.shadowBlur = 0;
     this.ctx.strokeStyle = "#333";
 
     // Outer Ring
@@ -238,6 +299,18 @@ class Speedo {
     this.ctx.stroke();
 
     this.ctx.fillStyle = "#FFF";
+    this.ctx.textAlign = "center";
+    // Ticks and labels 
+    for (let i = 0; i <= speedo.step ; i++ ){
+      let step = speedo.min + i * Math.round((speedo.max-speedo.min)/speedo.step);
+      let sliceEnd = this.calcAngle(speedo,step);
+      this.drawTick(speedo,sliceEnd, i % 2 == 0 ? 3 : 1, i % 2 == 0 ? step.toString() : '');
+    }
+  }
+
+  drawValue(speedo) {
+    this.ctx.shadowBlur = 0;
+    this.ctx.fillStyle = "#FFF";
     if (speedo.display !="none"){  
       if (speedo.display =="big"){
         // Value
@@ -259,13 +332,6 @@ class Speedo {
       }
     }
    
-    // Ticks and labels 
-    for (let i = 0; i <= speedo.step ; i++ ){
-      let step = speedo.min + i * Math.round((speedo.max-speedo.min)/speedo.step);
-      let sliceEnd = this.calcAngle(speedo,step);
-      this.drawTick(speedo,sliceEnd, i % 2 == 0 ? 3 : 1, i % 2 == 0 ? step.toString() : '');
-    }
-    
     // Value Arc
     if (Array.isArray(speedo.color)){
       for(let i=0; i<speedo.color.length;i++){
