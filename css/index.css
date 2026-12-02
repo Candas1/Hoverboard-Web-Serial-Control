@@ -5,9 +5,17 @@ html, body {
 
 body {
   /* Fullscreen app (viewport-fit=cover): keep the controls out of the camera cutout.
+     The values are set by applySafeArea() in index.js.
      The Dash and Ctrl canvases are positioned on the whole screen. */
   box-sizing: border-box;
-  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  padding: var(--safe-top, 0px) var(--safe-right, 0px) var(--safe-bottom, 0px) var(--safe-left, 0px);
+}
+
+#safearea{
+  /* Reads the size of the areas reserved by the system (camera cutout, bars) */
+  position: fixed;
+  visibility: hidden;
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
 }
 
 input[type=checkbox] {
