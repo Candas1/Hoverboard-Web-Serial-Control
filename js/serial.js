@@ -6,12 +6,12 @@ class Serial {
     this.lastStatsUpdate = Date.now();
     this.statsUpdateFrequency = 500;
 
-    // Buffer
-    this.bufferSize = size;
-    this.writeBuffer = new ArrayBuffer(this.bufferSize);
-    this.writedv = new DataView(this.writeBuffer);
-    this.writeOffset = 0;
-    this.readOffset = 0;
+    // Receive buffer: bytes not decoded yet are kept at the start of the buffer
+    this.buffer = new Uint8Array(size);
+    this.bufferLength = 0;
+    this.bytesReceived = 0;
+    this.bytesRead = 0;
+    this.maxLineLength = size;
     
     // Web bluetooth
     this.bluetoothName = 'BT05';
@@ -30,33 +30,13 @@ class Serial {
     // Length of outgoing UART binary messages
     this.serial_length = 8;
 
-    // UART incoming binary messages
-    this.binary = new Struct(
-      { frame:"uint16",
-        cmd1:"int16",
-        cmd2:"int16",
-        speedR:"int16",
-        speedL:"int16",
-        batV:"int16",
-        temp:"int16",
-        cmdLed:"uint16",
-        checksum:"uint16"
-      },0,true);
-      this.binarycur = new Struct(
-        { frame:"uint16",
-          cmd1:"int16",
-          cmd2:"int16",
-          speedR:"int16",
-          speedL:"int16",
-          batV:"int16",
-          temp:"int16",
-          dccurr:"int16",
-          cmdLed:"uint16",
-          checksum:"uint16"
-        },0,true);
-    this.usartFeedback = this.binarycur;
-    //this.readBuffer = new ArrayBuffer(this.usartFeedback.byteLength);
-    //this.readdv = new DataView(this.readBuffer);
+    // UART incoming binary messages: field names and types, all fields are 16-bit little-endian
+    this.feedback = {
+      binary:    [["frame","uint16"],["cmd1","int16"],["cmd2","int16"],["speedR","int16"],["speedL","int16"],
+                  ["batV","int16"],["temp","int16"],["cmdLed","uint16"],["checksum","uint16"]],
+      binarycur: [["frame","uint16"],["cmd1","int16"],["cmd2","int16"],["speedR","int16"],["speedL","int16"],
+                  ["batV","int16"],["temp","int16"],["dccurr","int16"],["cmdLed","uint16"],["checksum","uint16"]],
+    };
 
     // UART outgoing binary messages
     this.usartCommand = new Struct(
@@ -80,6 +60,7 @@ class Serial {
     // IBUS
     this.ibus_channels = 14;
     this.ibus_length = this.ibus_channels*2+4;
+    this.ibus_command = 0x40; // command 0x40: channel values
   }
 
   setConnected(){
@@ -140,8 +121,7 @@ class Serial {
               break;
             }
     
-            this.bufferWrite(value);
-            this.readLoop();
+            this.receive(value);
             if (!this.connected) break;
           }
         }catch (error) {
@@ -197,8 +177,7 @@ class Serial {
 
   handleCharacteristicValueChanged(event) {
     let chunk = new Uint8Array(event.target.value.buffer);
-    serial.bufferWrite(chunk);
-    serial.readLoop();
+    serial.receive(chunk);
   }
 
   onDisconnected(event) {
@@ -206,159 +185,133 @@ class Serial {
     serial.setDisconnected();
   }
 
-  bufferWrite(chunk){
-    // add new chunk to the buffer
-    for (let i=0, strLen=chunk.length; i < strLen; i++) {       
-      this.writedv.setUint8(this.address(this.writeOffset),chunk[i],true);
-      this.setWriteOffset(this.writeOffset + 1);
+  receive(chunk){
+    // Add the new chunk at the end of the bytes not decoded yet
+    if (this.bufferLength + chunk.length > this.buffer.length){
+      let bigger = new Uint8Array(2 * (this.bufferLength + chunk.length));
+      bigger.set(this.buffer.subarray(0, this.bufferLength));
+      this.buffer = bigger;
     }
-  }
+    this.buffer.set(chunk, this.bufferLength);
+    this.bufferLength += chunk.length;
+    this.bytesReceived += chunk.length;
 
-  readLoop(){
-    if (this.protocol.startsWith("binary")){
-      // read as long as there is enough data in the buffer
-      while ( (this.writeOffset) >= (this.readOffset + this.usartFeedback.byteLength)){
-        this.readBinary();
-      }
-    }else{
-      // Read buffer until \n
-      while ( (this.writeOffset) >= (this.readOffset)){
-        if (this.writedv.getUint8(this.address(this.readOffset),true) != 0x0A){
-          this.skipByte();
-        }else{
-          let found = this.readAscii();
-          if (!found) break;
-        }
-      }
+    // Decode as many messages as possible, then drop the decoded bytes
+    let decoded = this.protocol.startsWith("binary") ? this.readBinary() : this.readAscii();
+    this.buffer.copyWithin(0, decoded, this.bufferLength);
+    this.bufferLength -= decoded;
+    this.bytesRead += decoded;
+
+    // Ascii line too long (no \n, wrong mode?): drop it and wait for the next \n
+    if (this.bufferLength > this.maxLineLength){
+      this.skip += this.bufferLength;
+      this.bytesRead += this.bufferLength;
+      this.bufferLength = 0;
     }
+
     this.displayStats();
-  }
-
-  address(offset){
-    return offset%this.bufferSize;
-  }
-  
-  setReadOffset(offset){
-    this.readOffset = offset; 
-  }
-
-  setWriteOffset(offset){
-    this.writeOffset = offset;
-  }
-
-  skipByte(){
-    this.setReadOffset(this.readOffset + 1); // incorrect start frame, increase read offset
-    this.skip++;
   }
 
   displayStats(){
     if ( ( Date.now() - this.lastStatsUpdate < this.statsUpdateFrequency) || statsdiv.style.display == 'none' ) return;
       this.lastStatsUpdate = Date.now();
 
-    read.value = this.address(this.readOffset);
-    write.value = this.address(this.writeOffset);
+    read.value = this.bytesRead;
+    write.value = this.bytesReceived;
     success.value = this.success;
     skip.value = this.skip;
     error.value = this.error;
   }
 
   readBinary(){
-    this.usartFeedback = this[this.protocol];
-    var readBuffer = new ArrayBuffer(this.usartFeedback.byteLength);
-    var readdv = new DataView(readBuffer);
-
-    // copy chunk to new arrayBuffer
-    for (let i=0, strLen=this.usartFeedback.byteLength; i < strLen; i++) {       
-      let val = this.writedv.getUint8(this.address(this.readOffset + i),true);
-      readdv.setUint8(i,val,true);
-    }
-    
-    // Read struct
-    let message = this.usartFeedback.read(readdv);
-    if (message.frame != this.serial_start_frame){
-      this.skipByte();    
-      return;  
-    }
-    // Checksum is XOR of all fields except checksum cast to Uint
-    let calcChecksum = new Uint16Array([
-                           Object.keys(message)
-                                 .filter(key => key != "checksum" )
-                                 .map( key => message[key])
-                                 .reduce( (acc,curr) => (acc ^ curr) )
-                           ])[0];
-    
-                   
-    
-    // validate checksum
-    if ( message.checksum == calcChecksum ){
-      this.update(message);
-    }else{  
-      this.error++;
-      log.write(Object.keys( message ).map( key => (key + ":" + message[key])).join(" "),2);
-    }
-
-    this.setReadOffset(this.readOffset + this.usartFeedback.byteLength); // increase read offset by message size
-  }
- 
-  readAscii(){
-    let string = '';
-    let i = 1;
-    let found = false;
-    // read until next \n
-    while (this.writeOffset >= this.readOffset + i){
-      let char = this.writedv.getUint8(this.address(this.readOffset + i),true); 
-      if ( char == 0x0A){
-        // Save new read pointer
-        this.setReadOffset(this.readOffset + i);
-        found = true;
-        break;  
-      }else{
-        string += String.fromCharCode(char);
-        i++;
+    // Returns the number of bytes decoded
+    let fields = this.feedback[this.protocol];
+    let frameLength = fields.length * 2;
+    let i = 0;
+    while (this.bufferLength - i >= frameLength){
+      // Start frame 0xABCD is sent little-endian: 0xCD then 0xAB
+      if (this.buffer[i] != 0xCD || this.buffer[i+1] != 0xAB){
+        i++; // incorrect start frame, try from the next byte
+        this.skip++;
+        continue;
       }
+
+      // Read the fields directly from the buffer, without copying
+      let dv = new DataView(this.buffer.buffer, i, frameLength);
+      let message = {};
+      let calcChecksum = 0;
+      for (let f = 0; f < fields.length; f++){
+        let [name, type] = fields[f];
+        message[name] = (type == "int16") ? dv.getInt16(2*f, true) : dv.getUint16(2*f, true);
+        // Checksum is XOR of all 16-bit fields except the checksum itself
+        if (name != "checksum") calcChecksum ^= dv.getUint16(2*f, true);
+      }
+
+      // validate checksum
+      if ( message.checksum == calcChecksum ){
+        this.update(message);
+      }else{
+        this.error++;
+        log.write(Object.keys( message ).map( key => (key + ":" + message[key])).join(" "),2);
+      }
+
+      i += frameLength; // next message
     }
-    
-    // \n not found, buffer probably doesn't have enough data, exit
-    if (!found){
-      return false;
+    return i;
+  }
+
+  readAscii(){
+    // Returns the number of bytes decoded.
+    // Lines end with \n. The \n before a line is kept at the start of the buffer,
+    // so the buffer always starts with \n once the first line end was found.
+    let i = 0;
+
+    // Not synchronised yet: drop the bytes before the first \n
+    if (this.buffer[0] != 0x0A){
+      let end = this.buffer.subarray(0, this.bufferLength).indexOf(0x0A);
+      i = (end < 0) ? this.bufferLength : end;
+      this.skip += i;
     }
 
+    while (i < this.bufferLength){
+      let end = this.buffer.subarray(0, this.bufferLength).indexOf(0x0A, i + 1);
+      if (end < 0) break; // \n not found, wait for more data
+      this.parseAscii(String.fromCharCode.apply(null, this.buffer.subarray(i + 1, end)));
+      i = end;
+    }
+    return i;
+  }
+
+  parseAscii(string){
     let words = string.split(" ");
     let message = {};
-    let err = false;
 
     // It's an error, show in red
     if (string[0] == "!"){
       log.write(string,2);
-      return true;
-    }else{
-      // If first word doesn't contain semi-colon, no need to parse it
-      if (/^.*[:]-?\d+$/.test(words[0]) == false){
-        log.write(string,3);
-        return true;
-      }
+      return;
     }
-    
+
+    // If first word doesn't contain semi-colon, no need to parse it
+    if (/^.*[:]-?\d+$/.test(words[0]) == false){
+      log.write(string,3);
+      return;
+    }
+
     for(let j = 0; j < words.length; j++) {
       let [index,value] = words[j].split(':');
-      
-      // Skip rows having empty values
-      if (value === undefined){
-        //log.write(string,3);
-        //return true;
-        continue;
-      }
+
+      // Skip words without a value
+      if (value === undefined) continue;
       message[index] = value;
     }
-  
-    if (!err && Object.entries(message).length > 0) {
+
+    if (Object.entries(message).length > 0) {
       this.update(message);
     }else{
       this.error++;
       log.write(string,2);
     }
-
-    return true;
   }
 
   update(message){
@@ -429,12 +382,19 @@ class Serial {
       // Web Bluetooth
       let chunksize = 20;
       let sent = 0;
-      while(sent < bytes.length){
-        // Sent chunks of 20 bytes because of BLE limitation
-        this.bleSending = true;
-        await this.characteristic.writeValueWithoutResponse(bytes.slice(sent,sent+chunksize));
+      // Keep bleSending set until the whole message is sent, so another message
+      // cannot be sent between two chunks, and reset it even if a write fails
+      this.bleSending = true;
+      try{
+        while(sent < bytes.length){
+          // Sent chunks of 20 bytes because of BLE limitation
+          await this.characteristic.writeValueWithoutResponse(bytes.slice(sent,sent+chunksize));
+          sent += chunksize;
+        }
+      }catch (error){
+        console.log(error);
+      }finally{
         this.bleSending = false;
-        sent += chunksize;
       }
     } 
   }
