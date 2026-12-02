@@ -15,6 +15,10 @@ class Speedo {
     this.smoothing = 80; // time constant in ms
     this.animating = false;
     this.frameCallback = this.frame.bind(this);
+
+    // When the phone is rotated, each dial turns and moves to its new place
+    this.transition = null;
+    this.transitionDuration = 400; // ms
     this.color = { blue:{},orange:{},red:{},green:{},purple:{}};
         
     // Blue
@@ -53,11 +57,28 @@ class Speedo {
   }
 
   initCanvas(){
+    let width = this.cnv.parentElement.clientWidth;
+    let height = this.cnv.parentElement.clientHeight;
+    let angle = this.screenAngle();
+    let sizeChanged = (width != this.cnv.width || height != this.cnv.height);
 
-    this.cnv.width = this.cnv.parentElement.clientWidth;
-    this.cnv.height = this.cnv.parentElement.clientHeight;
+    // Phone rotated while the Dash is displayed: animate from the old layout.
+    // The resize and the screen angle can come in two events, in any order.
+    if (view == "speedo" && this.cnv.width > 0 && this.cnv.height > 0 &&
+        (width > height) != (this.cnv.width > this.cnv.height)){
+      this.startTransition(width, height);
+    }
+    if (this.transition && angle != this.transition.angle){
+      this.setTransitionStart(angle);
+    }
+    // Angle of the current layout: kept if only the angle came yet
+    if (sizeChanged || this.transition || view != "speedo") this.layoutAngle = angle;
 
-    if (window.screen.orientation.type.includes("landscape")){
+    this.cnv.width = width;
+    this.cnv.height = height;
+
+    // Layout from the canvas shape: screen.orientation can still be the old one during a resize event
+    if (this.cnv.width > this.cnv.height){
       this.speedometer.batV.x = this.speedometer.speedRPM.x = this.cnv.width/2;
       this.speedometer.batV.y = this.speedometer.speedRPM.y = this.cnv.height/2;
       this.speedometer.batV.r = this.speedometer.speedRPM.r = this.cnv.height/2.5;
@@ -132,6 +153,51 @@ class Speedo {
     this.startAnimation();
   }
 
+  screenAngle(){
+    // Angle of the screen content in degrees, 0 if unknown
+    if (window.screen.orientation) return window.screen.orientation.angle;
+    return window.orientation || 0;
+  }
+
+  startTransition(width, height){
+    // Keep the old layout, the start of the animation is computed from it
+    let old = {};
+    for (let key in this.speedometer){
+      let speedo = this.speedometer[key];
+      old[key] = {x: speedo.x, y: speedo.y, r: speedo.r};
+    }
+    this.transition = {old: old, oldAngle: this.layoutAngle,
+                       oldWidth: this.cnv.width, oldHeight: this.cnv.height,
+                       width: width, height: height};
+    this.setTransitionStart(this.screenAngle());
+    this.startAnimation();
+  }
+
+  setTransitionStart(angle){
+    // Each dial starts where the old layout is seen after rotating the phone:
+    // the old layout turned by the screen rotation, around the center of the canvas.
+    let tr = this.transition;
+    tr.angle = angle;
+    tr.start = performance.now();
+    tr.progress = 0;
+
+    // Screen rotation between -180 and 180 degrees (0 -> 270 is a -90 rotation)
+    let rotation = ((angle - tr.oldAngle) % 360 + 540) % 360 - 180;
+    let turn = -rotation * Math.PI / 180; // 0 if not known yet: dials only move
+    // The short side of the screen stays the same physical edge: scale the old layout
+    // with it (CSS pixels change size when the page zoom changes with the orientation)
+    let scale = Math.min(tr.width, tr.height) / Math.min(tr.oldWidth, tr.oldHeight);
+    tr.from = {};
+    for (let key in tr.old){
+      let dx = (tr.old[key].x - tr.oldWidth / 2) * scale;
+      let dy = (tr.old[key].y - tr.oldHeight / 2) * scale;
+      tr.from[key] = {x: tr.width / 2 + dx * Math.cos(turn) - dy * Math.sin(turn),
+                      y: tr.height / 2 + dx * Math.sin(turn) + dy * Math.cos(turn),
+                      r: tr.old[key].r * scale,
+                      angle: turn};
+    }
+  }
+
   startAnimation(){
     // Redraw at the next screen refresh, if not already animating
     if (this.animating || view != "speedo") return;
@@ -156,10 +222,15 @@ class Speedo {
       }
     }
 
+    if (this.transition){
+      this.transition.progress = Math.min(1, (now - this.transition.start) / this.transitionDuration);
+      if (this.transition.progress >= 1) this.transition = null;
+    }
+
     this.display();
 
-    // Keep animating while a needle moves, stop otherwise to save battery
-    if (moving && view == "speedo"){
+    // Keep animating while a needle or a dial moves, stop otherwise to save battery
+    if ((moving || this.transition) && view == "speedo"){
       requestAnimationFrame(this.frameCallback);
     }else{
       this.animating = false;
@@ -178,6 +249,10 @@ class Speedo {
   }
 
   display(){
+    if (this.transition){
+      this.displayTransition();
+      return;
+    }
     if (this.dialsChanged) this.drawDials();
 
     // Copy the dials, then draw the values
@@ -185,6 +260,33 @@ class Speedo {
     this.ctx.drawImage(this.dialCnv, 0, 0);
     for (let key in this.speedometer){
       this.drawValue(this.speedometer[key]);
+    }
+  }
+
+  displayTransition(){
+    // Dials move, so they are drawn directly instead of copied from dialCnv
+    let t = this.transition.progress;
+    let ease = t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) * (1 - t);
+    this.ctx.shadowBlur = 0;
+    this.ctx.fillStyle = "black";
+    this.ctx.fillRect(0, 0, this.cnv.width, this.cnv.height);
+
+    // Same order as display(): all dials, then all values
+    for (let draw of [this.drawDial, this.drawValue]){
+      for (let key in this.speedometer){
+        let speedo = this.speedometer[key];
+        let from = this.transition.from[key];
+        let [x, y, r] = [speedo.x, speedo.y, speedo.r];
+
+        // Draw the dial around (0,0) with the current size, then move and turn it
+        this.ctx.save();
+        this.ctx.translate(from.x + (x - from.x) * ease, from.y + (y - from.y) * ease);
+        this.ctx.rotate(from.angle * (1 - ease));
+        [speedo.x, speedo.y, speedo.r] = [0, 0, from.r + (r - from.r) * ease];
+        draw.call(this, speedo);
+        [speedo.x, speedo.y, speedo.r] = [x, y, r];
+        this.ctx.restore();
+      }
     }
   }
 

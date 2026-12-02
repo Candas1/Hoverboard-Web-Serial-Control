@@ -125,6 +125,13 @@ window.addEventListener("orientationchange", function(event) {
   speedo.initCanvas();
 });
 
+// The screen angle can change after the resize event: the Dash uses it for its rotation animation
+if (window.screen.orientation) {
+  window.screen.orientation.addEventListener("change", function(event) {
+    speedo.initCanvas();
+  });
+}
+
 window.onbeforeunload = function(event){ serial.connected = false;};
 
 // Execute a function when the user releases a key on the keyboard
