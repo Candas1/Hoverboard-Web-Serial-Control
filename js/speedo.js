@@ -57,8 +57,10 @@ class Speedo {
   }
 
   initCanvas(){
-    let width = this.cnv.parentElement.clientWidth;
-    let height = this.cnv.parentElement.clientHeight;
+    // Size of the canvas on the screen, so the image is not stretched.
+    // When the canvas is hidden (size 0), use its container.
+    let width = this.cnv.clientWidth || this.cnv.parentElement.clientWidth;
+    let height = this.cnv.clientHeight || this.cnv.parentElement.clientHeight;
     let angle = this.screenAngle();
     let sizeChanged = (width != this.cnv.width || height != this.cnv.height);
 
