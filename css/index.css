@@ -3,6 +3,13 @@ html, body {
   height: 100%;
 }
 
+body {
+  /* Fullscreen app (viewport-fit=cover): keep the controls out of the camera cutout.
+     The Dash and Ctrl canvases are positioned on the whole screen. */
+  box-sizing: border-box;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+
 input[type=checkbox] {
   transform: scale(2.5);
   margin-top: 12px;
