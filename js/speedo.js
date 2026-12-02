@@ -23,6 +23,9 @@ class Speedo {
     // When the screen can be locked in landscape (installed app), the screen does not rotate:
     // the dials turn by quarter turns, following the gravity measured by the accelerometer
     this.dialAngle = 0; // radians, multiple of PI/2
+    // Turn of the dial places: follows the quarter turns, but not the half turns
+    // (on a half turn each dial turns around its own center and stays in place)
+    this.placeAngle = 0;
     this.gravity = {x: 0, y: 0};
     this.gravityOn = false;
     this.motionCallback = this.onMotion.bind(this);
@@ -102,7 +105,7 @@ class Speedo {
 
   layout(){
     // Size of the screen as the user sees it: width and height swapped when the dials are turned by 90 degrees
-    let turned = Math.abs(Math.sin(this.dialAngle)) > 0.5;
+    let turned = Math.abs(Math.sin(this.placeAngle)) > 0.5;
     let width  = turned ? this.cnv.height : this.cnv.width;
     let height = turned ? this.cnv.width  : this.cnv.height;
     let s = this.speedometer;
@@ -134,8 +137,8 @@ class Speedo {
       s.temp.r = s.DCLink.r = s.speedRPM.r/1.5;
     }
 
-    // Turn this layout by dialAngle around the center of the canvas
-    let [cos, sin] = [Math.cos(this.dialAngle), Math.sin(this.dialAngle)];
+    // Turn this layout by placeAngle around the center of the canvas, and each dial by dialAngle
+    let [cos, sin] = [Math.cos(this.placeAngle), Math.sin(this.placeAngle)];
     for (let key in s){
       let dx = s[key].x - width/2;
       let dy = s[key].y - height/2;
@@ -160,7 +163,7 @@ class Speedo {
     this.gravityOn = false;
     window.removeEventListener("devicemotion", this.motionCallback);
     window.screen.orientation.unlock();
-    this.dialAngle = 0;
+    this.dialAngle = this.placeAngle = 0;
     this.layout();
     this.dialsChanged = true;
   }
@@ -196,6 +199,10 @@ class Speedo {
     // direction (+1 or -1): way the phone was turned, used for a half turn
     this.startTransition(this.cnv.width, this.cnv.height);
     this.transition.direction = direction;
+    // Quarter turn: the dial places turn too. Half turn: they stay, each dial turns in place.
+    let turn = this.normalizeAngle(angle - this.dialAngle);
+    this.transition.placeTurn = (Math.abs(Math.abs(turn) - Math.PI) < 0.01) ? 0 : turn;
+    this.placeAngle = this.normalizeAngle(this.placeAngle + this.transition.placeTurn);
     this.dialAngle = angle;
     this.layout();
     this.dialsChanged = true;
@@ -381,13 +388,14 @@ class Speedo {
           turn = Math.PI * this.transition.direction;
         }
 
-        // Move around the center of the screen, turning like the dial, so the dials turn
-        // together instead of crossing each other (angle and distance from the center)
+        // Move around the center of the screen, turning like the dial places, so the dials
+        // turn together instead of crossing each other (angle and distance from the center)
+        let placeTurn = (this.transition.placeTurn !== undefined) ? this.transition.placeTurn : turn;
         let angleFrom = Math.atan2(from.y - cy, from.x - cx);
         let angleTo   = Math.atan2(speedo.y - cy, speedo.x - cx);
         let distFrom  = Math.hypot(from.x - cx, from.y - cy);
         let distTo    = Math.hypot(speedo.x - cx, speedo.y - cy);
-        let move  = turn + this.normalizeAngle(angleTo - angleFrom - turn);
+        let move  = placeTurn + this.normalizeAngle(angleTo - angleFrom - placeTurn);
         let angle = angleFrom + move * ease;
         let dist  = distFrom + (distTo - distFrom) * ease;
 
