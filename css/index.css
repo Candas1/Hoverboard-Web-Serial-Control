@@ -83,6 +83,10 @@ input[type=checkbox] {
   width:100%;
   height:100%;
   display:none;
+  /* When the phone is rotated, the browser can show the old image before it is redrawn:
+     keep its proportions instead of stretching it */
+  object-fit: contain;
+  background-color: black;
 }
 
 #success{

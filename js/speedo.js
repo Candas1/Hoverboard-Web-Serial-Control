@@ -4,9 +4,29 @@ class Speedo {
     this.ctx = cnv.getContext('2d');
     this.direction = 1;
     this.autolimit = true;
-    this.lastSpeedoDisplay = Date.now();
-    this.speedoDisplayFrequency = 50;
     this.speedometer = [];
+
+    // Dials (rings, ticks, labels) are drawn once on this canvas, then copied at each frame
+    this.dialCnv = document.createElement('canvas');
+    this.dialCtx = this.dialCnv.getContext('2d');
+    this.dialsChanged = true;
+
+    // Needles move smoothly towards the received value, redrawn at the screen refresh rate
+    this.smoothing = 80; // time constant in ms
+    this.animating = false;
+    this.frameCallback = this.frame.bind(this);
+
+    // When the phone is rotated, each dial turns and moves to its new place
+    this.transition = null;
+    this.transitionDuration = 1200; // ms
+
+    // When the screen can be locked in landscape (installed app), the screen does not rotate:
+    // the dials stay in place and each one turns around its own center by quarter turns,
+    // following the gravity measured by the accelerometer
+    this.dialAngle = 0; // radians, multiple of PI/2
+    this.gravity = {x: 0, y: 0};
+    this.gravityOn = false;
+    this.motionCallback = this.onMotion.bind(this);
     this.color = { blue:{},orange:{},red:{},green:{},purple:{}};
         
     // Blue
@@ -37,51 +57,154 @@ class Speedo {
       "DCLink"  :{name:"DCLink"  ,x:0,y:0,r:0,value:0,min:-30 ,max:30  ,step:12,start:155,end:385,decimal:1,icon:""  ,unit:"A"   ,display:"big"  ,labels:true ,ticks:true,color:[{name:"red",from:-30,to:-20},{name:"orange",from:-20,to:-10},{name:"green",from:-10,to:0},{name:"green",from:0,to:10},{name:"orange",from:10,to:20},{name:"red",from:20,to:30}]},
       "temp"    :{name:"temp"    ,x:0,y:0,r:0,value:0,min:25  ,max:55  ,step:6 ,start:125,end:55 ,decimal:1,icon:"🌡",unit:"°"   ,display:"small",labels:true ,ticks:true,color:[{name:"green",from:0,to:35.8},{name:"orange",from:35.8,to:48.9},{name:"red",from:48.9,to:55}]},
     };
+    for (let key in this.speedometer) this.speedometer[key].target = this.speedometer[key].value;
     this.initCanvas();
 
     // Update screen if new data   
     telemetry.addEventListener("update", this.update.bind(this), false);
   }
 
-  initCanvas(){
+  initCanvas(angleTimeout){
+    // Size of the canvas on the screen, so the image is not stretched.
+    // When the canvas is hidden (size 0), use its container.
+    let width = this.cnv.clientWidth || this.cnv.parentElement.clientWidth;
+    let height = this.cnv.clientHeight || this.cnv.parentElement.clientHeight;
+    let angle = this.screenAngle();
+    let sizeChanged = (width != this.cnv.width || height != this.cnv.height);
+    let rotated = (view == "speedo" && this.cnv.width > 0 && this.cnv.height > 0 &&
+                   (width > height) != (this.cnv.width > this.cnv.height));
 
-    this.cnv.width = this.cnv.parentElement.clientWidth;
-    this.cnv.height = this.cnv.parentElement.clientHeight;
-
-    if (window.screen.orientation.type.includes("landscape")){
-      this.speedometer.batV.x = this.speedometer.speedRPM.x = this.cnv.width/2;
-      this.speedometer.batV.y = this.speedometer.speedRPM.y = this.cnv.height/2;
-      this.speedometer.batV.r = this.speedometer.speedRPM.r = this.cnv.height/2.5;
- 
-      this.speedometer.cmd2.x = this.speedometer.speedKMH.x = (this.speedometer.speedRPM.x - this.speedometer.speedRPM.r) /2;
-      this.speedometer.cmd2.y = this.speedometer.speedKMH.y = this.cnv.height/2;
-      this.speedometer.cmd2.r = this.speedometer.speedKMH.r = this.speedometer.speedRPM.r/1.5;
-
-      this.speedometer.temp.x = this.speedometer.DCLink.x = this.cnv.width - (this.speedometer.speedRPM.x - this.speedometer.speedRPM.r) /2;
-      this.speedometer.temp.y = this.speedometer.DCLink.y = this.cnv.height/2;
-      this.speedometer.temp.r = this.speedometer.DCLink.r = this.speedometer.speedRPM.r/1.5;
-    }else{
-      this.speedometer.batV.x = this.speedometer.speedRPM.x = this.cnv.width/2;
-      this.speedometer.batV.y = this.speedometer.speedRPM.y = this.cnv.height/2;
-      this.speedometer.batV.r = this.speedometer.speedRPM.r = this.cnv.height/5;
- 
-      this.speedometer.cmd2.x = this.speedometer.speedKMH.x = this.cnv.width/2;
-      this.speedometer.cmd2.y = this.speedometer.speedKMH.y = (this.speedometer.speedRPM.y - this.speedometer.speedRPM.r) /2;
-      this.speedometer.cmd2.r = this.speedometer.speedKMH.r = this.speedometer.speedRPM.r/1.5;
-
-      this.speedometer.temp.x = this.speedometer.DCLink.x = this.cnv.width/2;
-      this.speedometer.temp.y = this.speedometer.DCLink.y = this.cnv.height - (this.speedometer.speedRPM.y - this.speedometer.speedRPM.r) /2;
-      this.speedometer.temp.r = this.speedometer.DCLink.r = this.speedometer.speedRPM.r/1.5;
+    // The resize and the screen angle can come in two events, in any order.
+    // Resize first: keep the old image (not stretched, see object-fit in the css) until the
+    // angle comes, so the animation starts directly with the right turn. 300 ms at most:
+    // the angle never changes when a desktop window is resized.
+    if (rotated && !this.transition && angle == this.layoutAngle && !angleTimeout){
+      if (!this.angleTimer) this.angleTimer = setTimeout(() => { this.angleTimer = null; this.initCanvas(true); }, 300);
+      return;
     }
-    
+    clearTimeout(this.angleTimer);
+    this.angleTimer = null;
+
+    // Phone rotated while the Dash is displayed: animate from the old layout
+    if (rotated) this.startTransition(width, height);
+    if (this.transition && angle != this.transition.angle){
+      this.setTransitionStart(angle);
+    }
+    // Angle of the current layout: kept if only the angle came yet
+    if (sizeChanged || this.transition || view != "speedo") this.layoutAngle = angle;
+
+    this.cnv.width = width;
+    this.cnv.height = height;
+
+    this.layout();
+    this.dialsChanged = true;
+    this.display();
+  }
+
+  layout(){
+    let width  = this.cnv.width;
+    let height = this.cnv.height;
+    let s = this.speedometer;
+
+    // Layout from the screen shape: screen.orientation can still be the old one during a resize event
+    if (width > height){
+      s.batV.x = s.speedRPM.x = width/2;
+      s.batV.y = s.speedRPM.y = height/2;
+      s.batV.r = s.speedRPM.r = height/2.5;
+
+      s.cmd2.x = s.speedKMH.x = (s.speedRPM.x - s.speedRPM.r) /2;
+      s.cmd2.y = s.speedKMH.y = height/2;
+      s.cmd2.r = s.speedKMH.r = s.speedRPM.r/1.5;
+
+      s.temp.x = s.DCLink.x = width - (s.speedRPM.x - s.speedRPM.r) /2;
+      s.temp.y = s.DCLink.y = height/2;
+      s.temp.r = s.DCLink.r = s.speedRPM.r/1.5;
+    }else{
+      s.batV.x = s.speedRPM.x = width/2;
+      s.batV.y = s.speedRPM.y = height/2;
+      s.batV.r = s.speedRPM.r = height/5;
+
+      s.cmd2.x = s.speedKMH.x = width/2;
+      s.cmd2.y = s.speedKMH.y = (s.speedRPM.y - s.speedRPM.r) /2;
+      s.cmd2.r = s.speedKMH.r = s.speedRPM.r/1.5;
+
+      s.temp.x = s.DCLink.x = width/2;
+      s.temp.y = s.DCLink.y = height - (s.speedRPM.y - s.speedRPM.r) /2;
+      s.temp.r = s.DCLink.r = s.speedRPM.r/1.5;
+    }
+
+    // Each dial turns around its own center
+    for (let key in s){
+      s[key].angle = this.dialAngle;
+    }
+  }
+
+  enterView(){
+    // Lock the screen in landscape: works only when the page is fullscreen (installed app).
+    // Otherwise the screen keeps rotating and the dials follow it as before.
+    if (!window.screen.orientation || !window.screen.orientation.lock) return;
+    window.screen.orientation.lock("landscape-primary").then(() => {
+      this.gravityOn = true;
+      window.addEventListener("devicemotion", this.motionCallback);
+    }).catch(() => {});
+  }
+
+  leaveView(){
+    if (!this.gravityOn) return;
+    this.gravityOn = false;
+    window.removeEventListener("devicemotion", this.motionCallback);
+    window.screen.orientation.unlock();
+    this.dialAngle = 0;
+    this.layout();
+    this.dialsChanged = true;
+  }
+
+  onMotion(event){
+    let a = event.accelerationIncludingGravity;
+    if (!a || a.x === null || a.y === null) return;
+    // Low-pass filter: keep the gravity, remove the shakes
+    this.gravity.x = 0.8 * this.gravity.x + 0.2 * a.x;
+    this.gravity.y = 0.8 * this.gravity.y + 0.2 * a.y;
+    // Phone lying flat: gravity is not in the screen plane, keep the current orientation
+    if (Math.hypot(this.gravity.x, this.gravity.y) < 5) return;
+
+    // Direction of "up" on the screen: from the phone axes (x right, y up when held in portrait),
+    // minus the rotation of the screen content (90 degrees in landscape-primary)
+    let up = Math.atan2(this.gravity.x, this.gravity.y) - this.screenAngle() * Math.PI / 180;
+    // Turn by a quarter turn only when "up" is clearly closer to another quarter (20 degree margin)
+    let quarter = Math.PI / 2;
+    let difference = this.normalizeAngle(up - this.dialAngle);
+    if (Math.abs(difference) > quarter / 2 + 20 * Math.PI / 180){
+      this.setDialAngle(this.normalizeAngle(Math.round(up / quarter) * quarter), Math.sign(difference));
+    }
+  }
+
+  normalizeAngle(angle){
+    // Same angle between -PI and PI
+    return angle - 2 * Math.PI * Math.round(angle / (2 * Math.PI));
+  }
+
+  setDialAngle(angle, direction){
+    if (angle == this.dialAngle) return;
+    // Animate from the current layout (the screen itself does not rotate).
+    // direction (+1 or -1): way the phone was turned, used for a half turn
+    this.startTransition(this.cnv.width, this.cnv.height);
+    this.transition.direction = direction;
+    // The dials stay in place: only the screen rotation moves them
+    this.transition.placeTurn = 0;
+    this.dialAngle = angle;
+    this.layout();
+    this.dialsChanged = true;
     this.display();
   }
 
   setValue(key,value){
     if (key in this.speedometer){
-      this.speedometer[key].value = value;
+      // The needle moves to this target value in frame()
+      this.speedometer[key].target = Number(value);
       if (this.autolimit){
         // Adjust limits automatically
+        if (value > this.speedometer[key].max || value < this.speedometer[key].min) this.dialsChanged = true;
         this.speedometer[key].max = Math.max(this.speedometer[key].max,value);
         this.speedometer[key].min = Math.min(this.speedometer[key].min,value);
         if (Array.isArray(this.speedometer[key].color)){
@@ -103,9 +226,9 @@ class Speedo {
       let step = 100;
       // In demo mode, loop through value range of each speedometer
       for(let key in this.speedometer){
-        this.setValue(key,this.speedometer[key].value + (this.speedometer[key].max-this.speedometer[key].min)/step * this.direction);
-        if ((this.speedometer[key].value <= this.speedometer[key].min) ||
-            (this.speedometer[key].value >= this.speedometer[key].max)){
+        this.setValue(key,this.speedometer[key].target + (this.speedometer[key].max-this.speedometer[key].min)/step * this.direction);
+        if ((this.speedometer[key].target <= this.speedometer[key].min) ||
+            (this.speedometer[key].target >= this.speedometer[key].max)){
           switchDir = true;
         }
       }
@@ -117,11 +240,90 @@ class Speedo {
       }
     }
 
-    if (view=="speedo"){
-      // Check if display shoudl be refreshed  
-      if ( Date.now() - this.lastSpeedoDisplay < this.speedoDisplayFrequency) return;
-      this.lastSpeedoDisplay = Date.now();
-      this.display();
+    this.startAnimation();
+  }
+
+  screenAngle(){
+    // Angle of the screen content in degrees, 0 if unknown
+    if (window.screen.orientation) return window.screen.orientation.angle;
+    return window.orientation || 0;
+  }
+
+  startTransition(width, height){
+    // Keep the old layout, the start of the animation is computed from it
+    let old = {};
+    for (let key in this.speedometer){
+      let speedo = this.speedometer[key];
+      old[key] = {x: speedo.x, y: speedo.y, r: speedo.r, angle: speedo.angle};
+    }
+    this.transition = {old: old, oldAngle: this.layoutAngle,
+                       oldWidth: this.cnv.width, oldHeight: this.cnv.height,
+                       width: width, height: height};
+    this.setTransitionStart(this.screenAngle());
+    this.startAnimation();
+  }
+
+  setTransitionStart(angle){
+    // Each dial starts where the old layout is seen after rotating the phone:
+    // the old layout turned by the screen rotation, around the center of the canvas.
+    let tr = this.transition;
+    tr.angle = angle;
+    tr.start = performance.now();
+    tr.progress = 0;
+
+    // Screen rotation between -180 and 180 degrees (0 -> 270 is a -90 rotation)
+    let rotation = ((angle - tr.oldAngle) % 360 + 540) % 360 - 180;
+    let turn = -rotation * Math.PI / 180; // 0 if not known yet: dials only move
+    // The short side of the screen stays the same physical edge: scale the old layout
+    // with it (CSS pixels change size when the page zoom changes with the orientation)
+    let scale = Math.min(tr.width, tr.height) / Math.min(tr.oldWidth, tr.oldHeight);
+    tr.from = {};
+    for (let key in tr.old){
+      let dx = (tr.old[key].x - tr.oldWidth / 2) * scale;
+      let dy = (tr.old[key].y - tr.oldHeight / 2) * scale;
+      tr.from[key] = {x: tr.width / 2 + dx * Math.cos(turn) - dy * Math.sin(turn),
+                      y: tr.height / 2 + dx * Math.sin(turn) + dy * Math.cos(turn),
+                      r: tr.old[key].r * scale,
+                      angle: turn + tr.old[key].angle};
+    }
+  }
+
+  startAnimation(){
+    // Redraw at the next screen refresh, if not already animating
+    if (this.animating || view != "speedo") return;
+    this.animating = true;
+    this.lastFrame = performance.now();
+    requestAnimationFrame(this.frameCallback);
+  }
+
+  frame(now){
+    // Move each needle towards its target: a fraction of the distance, depending on the time since the last frame
+    let fraction = 1 - Math.exp(-(now - this.lastFrame) / this.smoothing);
+    this.lastFrame = now;
+    let moving = false;
+    for (let key in this.speedometer){
+      let speedo = this.speedometer[key];
+      let distance = speedo.target - speedo.value;
+      if (Math.abs(distance) > (speedo.max - speedo.min) / 10000){
+        speedo.value += distance * fraction;
+        moving = true;
+      }else{
+        speedo.value = speedo.target;
+      }
+    }
+
+    if (this.transition){
+      this.transition.progress = Math.min(1, (now - this.transition.start) / this.transitionDuration);
+      if (this.transition.progress >= 1) this.transition = null;
+    }
+
+    this.display();
+
+    // Keep animating while a needle or a dial moves, stop otherwise to save battery
+    if ((moving || this.transition) && view == "speedo"){
+      requestAnimationFrame(this.frameCallback);
+    }else{
+      this.animating = false;
     }
   }
 
@@ -137,12 +339,94 @@ class Speedo {
   }
 
   display(){
+    if (this.transition){
+      this.displayTransition();
+      return;
+    }
+    if (this.dialsChanged) this.drawDials();
+
+    // Copy the dials, then draw the values
+    this.ctx.shadowBlur = 0;
+    this.ctx.drawImage(this.dialCnv, 0, 0);
+    for (let key in this.speedometer){
+      let speedo = this.speedometer[key];
+      this.drawAt(speedo, this.drawValue, speedo.x, speedo.y, speedo.r, speedo.angle);
+    }
+  }
+
+  displayTransition(){
+    // Dials move, so they are drawn directly instead of copied from dialCnv
+    let t = this.transition.progress;
+    let ease = t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) * (1 - t);
+    this.ctx.shadowBlur = 0;
+    this.ctx.fillStyle = "black";
+    this.ctx.fillRect(0, 0, this.cnv.width, this.cnv.height);
+
+    let cx = this.cnv.width / 2;
+    let cy = this.cnv.height / 2;
+
+    // Same order as display(): all dials, then all values
+    for (let draw of [this.drawDial, this.drawValue]){
+      for (let key in this.speedometer){
+        let speedo = this.speedometer[key];
+        let from = this.transition.from[key];
+        // Shortest turn from the start angle to the final angle.
+        // Half turn: turn the way the phone was turned.
+        let turn = this.normalizeAngle(speedo.angle - from.angle);
+        if (Math.abs(Math.abs(turn) - Math.PI) < 0.01 && this.transition.direction){
+          turn = Math.PI * this.transition.direction;
+        }
+
+        // Screen rotation: move around the center of the screen, turning like the dials, so they
+        // turn together instead of crossing each other (angle and distance from the center).
+        // Dials turned by gravity: placeTurn is 0, they stay in place.
+        let placeTurn = (this.transition.placeTurn !== undefined) ? this.transition.placeTurn : turn;
+        let angleFrom = Math.atan2(from.y - cy, from.x - cx);
+        let angleTo   = Math.atan2(speedo.y - cy, speedo.x - cx);
+        let distFrom  = Math.hypot(from.x - cx, from.y - cy);
+        let distTo    = Math.hypot(speedo.x - cx, speedo.y - cy);
+        let move  = placeTurn + this.normalizeAngle(angleTo - angleFrom - placeTurn);
+        let angle = angleFrom + move * ease;
+        let dist  = distFrom + (distTo - distFrom) * ease;
+
+        this.drawAt(speedo, draw,
+                    cx + dist * Math.cos(angle),
+                    cy + dist * Math.sin(angle),
+                    from.r + (speedo.r - from.r) * ease,
+                    from.angle + turn * ease);
+      }
+    }
+  }
+
+  drawAt(speedo, draw, x, y, r, angle){
+    // Draw the dial around (0,0) with the size r, then move it to (x,y) and turn it
+    let [x0, y0, r0] = [speedo.x, speedo.y, speedo.r];
+    this.ctx.save();
+    this.ctx.translate(x, y);
+    this.ctx.rotate(angle);
+    [speedo.x, speedo.y, speedo.r] = [0, 0, r];
+    draw.call(this, speedo);
+    [speedo.x, speedo.y, speedo.r] = [x0, y0, r0];
+    this.ctx.restore();
+  }
+
+  drawDials(){
+    // Draw the parts that do not depend on the value on dialCnv.
+    // The drawing functions use this.ctx, so it points to dialCtx meanwhile.
+    this.dialCnv.width = this.cnv.width;
+    this.dialCnv.height = this.cnv.height;
+    let screenCtx = this.ctx;
+    this.ctx = this.dialCtx;
+
     this.ctx.fillStyle ="black";
     this.ctx.fillRect(0, 0, this.cnv.width, this.cnv.height);
-     
     for (let key in this.speedometer){
-      this.drawSpeedo(this.speedometer[key]);
+      let speedo = this.speedometer[key];
+      this.drawAt(speedo, this.drawDial, speedo.x, speedo.y, speedo.r, speedo.angle);
     }
+
+    this.ctx = screenCtx;
+    this.dialsChanged = false;
   }
 
   drawNeedle(speedo,color) {
@@ -189,8 +473,9 @@ class Speedo {
     return radian;
   }
 
-  getGradient(color){
-    let gradient = this.ctx.createLinearGradient(0, this.cnv.height, 0, 0);
+  getGradient(color, speedo){
+    // From the bottom to the top of the dial
+    let gradient = this.ctx.createLinearGradient(0, speedo.y + speedo.r, 0, speedo.y - speedo.r);
     gradient.addColorStop(0,this.color[color].color1);
     gradient.addColorStop(1,this.color[color].color2);
     return gradient;
@@ -201,7 +486,7 @@ class Speedo {
     this.ctx.lineWidth = speedo.r/10;
     this.ctx.shadowBlur = 20;
     this.ctx.shadowColor = this.color[color].color2;
-    this.ctx.strokeStyle = this.getGradient(color);
+    this.ctx.strokeStyle = this.getGradient(color, speedo);
     let startA = this.calcAngle(speedo,start);
     let endA   = this.calcAngle(speedo,end);  
     this.ctx.arc(speedo.x, 
@@ -213,8 +498,8 @@ class Speedo {
     this.ctx.stroke();
   }
 
-  drawSpeedo(speedo) {
-    
+  drawDial(speedo) {
+    this.ctx.shadowBlur = 0;
     this.ctx.strokeStyle = "#333";
 
     // Outer Ring
@@ -238,6 +523,18 @@ class Speedo {
     this.ctx.stroke();
 
     this.ctx.fillStyle = "#FFF";
+    this.ctx.textAlign = "center";
+    // Ticks and labels 
+    for (let i = 0; i <= speedo.step ; i++ ){
+      let step = speedo.min + i * Math.round((speedo.max-speedo.min)/speedo.step);
+      let sliceEnd = this.calcAngle(speedo,step);
+      this.drawTick(speedo,sliceEnd, i % 2 == 0 ? 3 : 1, i % 2 == 0 ? step.toString() : '');
+    }
+  }
+
+  drawValue(speedo) {
+    this.ctx.shadowBlur = 0;
+    this.ctx.fillStyle = "#FFF";
     if (speedo.display !="none"){  
       if (speedo.display =="big"){
         // Value
@@ -259,13 +556,6 @@ class Speedo {
       }
     }
    
-    // Ticks and labels 
-    for (let i = 0; i <= speedo.step ; i++ ){
-      let step = speedo.min + i * Math.round((speedo.max-speedo.min)/speedo.step);
-      let sliceEnd = this.calcAngle(speedo,step);
-      this.drawTick(speedo,sliceEnd, i % 2 == 0 ? 3 : 1, i % 2 == 0 ? step.toString() : '');
-    }
-    
     // Value Arc
     if (Array.isArray(speedo.color)){
       for(let i=0; i<speedo.color.length;i++){
