@@ -56,20 +56,29 @@ class Speedo {
     telemetry.addEventListener("update", this.update.bind(this), false);
   }
 
-  initCanvas(){
+  initCanvas(angleTimeout){
     // Size of the canvas on the screen, so the image is not stretched.
     // When the canvas is hidden (size 0), use its container.
     let width = this.cnv.clientWidth || this.cnv.parentElement.clientWidth;
     let height = this.cnv.clientHeight || this.cnv.parentElement.clientHeight;
     let angle = this.screenAngle();
     let sizeChanged = (width != this.cnv.width || height != this.cnv.height);
+    let rotated = (view == "speedo" && this.cnv.width > 0 && this.cnv.height > 0 &&
+                   (width > height) != (this.cnv.width > this.cnv.height));
 
-    // Phone rotated while the Dash is displayed: animate from the old layout.
     // The resize and the screen angle can come in two events, in any order.
-    if (view == "speedo" && this.cnv.width > 0 && this.cnv.height > 0 &&
-        (width > height) != (this.cnv.width > this.cnv.height)){
-      this.startTransition(width, height);
+    // Resize first: keep the old image (not stretched, see object-fit in the css) until the
+    // angle comes, so the animation starts directly with the right turn. 300 ms at most:
+    // the angle never changes when a desktop window is resized.
+    if (rotated && !this.transition && angle == this.layoutAngle && !angleTimeout){
+      if (!this.angleTimer) this.angleTimer = setTimeout(() => { this.angleTimer = null; this.initCanvas(true); }, 300);
+      return;
     }
+    clearTimeout(this.angleTimer);
+    this.angleTimer = null;
+
+    // Phone rotated while the Dash is displayed: animate from the old layout
+    if (rotated) this.startTransition(width, height);
     if (this.transition && angle != this.transition.angle){
       this.setTransitionStart(angle);
     }
