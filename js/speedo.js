@@ -179,8 +179,9 @@ class Speedo {
     let up = Math.atan2(this.gravity.x, this.gravity.y) - this.screenAngle() * Math.PI / 180;
     // Turn by a quarter turn only when "up" is clearly closer to another quarter (20 degree margin)
     let quarter = Math.PI / 2;
-    if (Math.abs(this.normalizeAngle(up - this.dialAngle)) > quarter / 2 + 20 * Math.PI / 180){
-      this.setDialAngle(this.normalizeAngle(Math.round(up / quarter) * quarter));
+    let difference = this.normalizeAngle(up - this.dialAngle);
+    if (Math.abs(difference) > quarter / 2 + 20 * Math.PI / 180){
+      this.setDialAngle(this.normalizeAngle(Math.round(up / quarter) * quarter), Math.sign(difference));
     }
   }
 
@@ -189,10 +190,12 @@ class Speedo {
     return angle - 2 * Math.PI * Math.round(angle / (2 * Math.PI));
   }
 
-  setDialAngle(angle){
+  setDialAngle(angle, direction){
     if (angle == this.dialAngle) return;
-    // Animate from the current layout (the screen itself does not rotate)
+    // Animate from the current layout (the screen itself does not rotate).
+    // direction (+1 or -1): way the phone was turned, used for a half turn
     this.startTransition(this.cnv.width, this.cnv.height);
+    this.transition.direction = direction;
     this.dialAngle = angle;
     this.layout();
     this.dialsChanged = true;
@@ -363,16 +366,34 @@ class Speedo {
     this.ctx.fillStyle = "black";
     this.ctx.fillRect(0, 0, this.cnv.width, this.cnv.height);
 
+    let cx = this.cnv.width / 2;
+    let cy = this.cnv.height / 2;
+
     // Same order as display(): all dials, then all values
     for (let draw of [this.drawDial, this.drawValue]){
       for (let key in this.speedometer){
         let speedo = this.speedometer[key];
         let from = this.transition.from[key];
-        // Shortest turn from the start angle to the final angle
+        // Shortest turn from the start angle to the final angle.
+        // Half turn: turn the way the phone was turned.
         let turn = this.normalizeAngle(speedo.angle - from.angle);
+        if (Math.abs(Math.abs(turn) - Math.PI) < 0.01 && this.transition.direction){
+          turn = Math.PI * this.transition.direction;
+        }
+
+        // Move around the center of the screen, turning like the dial, so the dials turn
+        // together instead of crossing each other (angle and distance from the center)
+        let angleFrom = Math.atan2(from.y - cy, from.x - cx);
+        let angleTo   = Math.atan2(speedo.y - cy, speedo.x - cx);
+        let distFrom  = Math.hypot(from.x - cx, from.y - cy);
+        let distTo    = Math.hypot(speedo.x - cx, speedo.y - cy);
+        let move  = turn + this.normalizeAngle(angleTo - angleFrom - turn);
+        let angle = angleFrom + move * ease;
+        let dist  = distFrom + (distTo - distFrom) * ease;
+
         this.drawAt(speedo, draw,
-                    from.x + (speedo.x - from.x) * ease,
-                    from.y + (speedo.y - from.y) * ease,
+                    cx + dist * Math.cos(angle),
+                    cy + dist * Math.sin(angle),
                     from.r + (speedo.r - from.r) * ease,
                     from.angle + turn * ease);
       }
